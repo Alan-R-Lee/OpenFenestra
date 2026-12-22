@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 using OpenFenestra.Core;
 
@@ -107,7 +108,7 @@ internal static class SmokeTest
             Check(addTab.IsVisible, "展开后恢复添加标签页按钮", checks);
             Check(Math.Abs(panel.Opacity - 1) < 0.01, "单击展开状态恢复透明度", checks);
             Trace("before high-resolution extraction");
-            var shellIcon = await Task.Run(() => ShellFiles.Icon(Environment.GetFolderPath(Environment.SpecialFolder.Windows) + @"\explorer.exe", 128)).WaitAsync(TimeSpan.FromSeconds(8));
+            var shellIcon = await ShellFiles.IconAsync(Environment.GetFolderPath(Environment.SpecialFolder.Windows) + @"\explorer.exe", 128).WaitAsync(TimeSpan.FromSeconds(8));
             Trace("after high-resolution extraction");
             Check(shellIcon is System.Windows.Media.Imaging.BitmapSource { PixelWidth: >= 96 }, "高分辨率 Shell 图标提取", checks);
             Check(ReferenceEquals(shellIcon, await ShellFiles.IconAsync(Environment.GetFolderPath(Environment.SpecialFolder.Windows) + @"\explorer.exe", 128)),
@@ -196,6 +197,7 @@ internal static class SmokeTest
                 Check(!firstDestination.Model.Collapsed && firstDestination.IsVisible
                     && ((ListBox)firstDestination.FindName("Items")).SelectedItem is EntryView { IsLocated: true } located && located.Path == inboxFile,
                     "一键归类后自动展开目标分栏并选中高亮新图标", checks);
+                await CheckFolderOpensAsync(loginWorkspace, samples, recent, checks);
                 var document = Path.Combine(samples, "第二批文档.txt"); File.WriteAllText(document, "document fixture");
                 var picture = Path.Combine(samples, "第二批图片.png"); File.WriteAllBytes(picture, [1, 2, 3]);
                 var link = Path.Combine(samples, "第二批快捷方式.url"); File.WriteAllText(link, "[InternetShortcut]\nURL=https://example.com");
@@ -264,7 +266,7 @@ internal static class SmokeTest
                 sortButton.ContextMenu!.Items.OfType<MenuItem>().Single(i => (string)i.Header == "新加入优先")
                     .RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent)); sortButton.ContextMenu.IsOpen = false;
                 Check(documentItems.Items[0] is EntryView { IsNew: true }, "排序菜单可切换到新加入优先", checks);
-                try { loginWorkspace.OpenItem(unavailable); }
+                try { await loginWorkspace.OpenItemAsync(unavailable); }
                 catch (FileNotFoundException) { }
                 Check(!loginWorkspace.Layout.ItemActivity.ContainsKey(unavailable), "打开失败不会计入使用次数", checks);
                 loginWorkspace.SaveNow();
@@ -344,6 +346,68 @@ internal static class SmokeTest
             Application.Current.Shutdown(exitCode);
         }
     }
+    private static async Task CheckFolderOpensAsync(WorkspaceController workspace, string samples, FenceGroup recent, List<string> checks)
+    {
+        var root = Directory.CreateDirectory(Path.Combine(samples, "模拟桌面")).FullName;
+        var ui = Environment.CurrentManagedThreadId;
+        var timeout = TimeSpan.FromSeconds(15);
+        using var releaseScan = new ManualResetEventSlim();
+        using var releaseOpen = new ManualResetEventSlim();
+        var scanStarted = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var openStarted = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var scans = 0;
+        var opens = 0;
+        IReadOnlyList<DesktopEntry> SlowScan()
+        {
+            scans++;
+            scanStarted.TrySetResult(Environment.CurrentManagedThreadId);
+            if (!releaseScan.Wait(timeout)) throw new TimeoutException();
+            return ShellFiles.MergeDesktopEntries([root], []);
+        }
+        void SlowOpen(string path)
+        {
+            if (!Directory.Exists(path) || Thread.CurrentThread.GetApartmentState() != ApartmentState.STA)
+                throw new InvalidOperationException("无效的文件夹或 Shell 线程");
+            opens++;
+            openStarted.TrySetResult(Environment.CurrentManagedThreadId);
+            if (!releaseOpen.Wait(timeout)) throw new TimeoutException();
+        }
+
+        var scan = workspace.ScanRecentAsync(SlowScan);
+        var folders = new List<string>();
+        try
+        {
+            var scanThread = await scanStarted.Task.WaitAsync(timeout);
+            for (var i = 0; i < 12; i++)
+            {
+                var path = Directory.CreateDirectory(Path.Combine(root, $"新建文件夹 ({i})")).FullName;
+                folders.Add(path);
+                await workspace.ScanRecentAsync(null, () => [root]).WaitAsync(timeout);
+                await workspace.ScanRecentAsync(SlowScan).WaitAsync(timeout);
+                var pending = workspace.OpenItemAsync(path, SlowOpen);
+                if (i == 0)
+                {
+                    var openThread = await openStarted.Task.WaitAsync(timeout);
+                    await workspace.OpenItemAsync(path, SlowOpen).WaitAsync(timeout);
+                    await System.Windows.Threading.Dispatcher.Yield(System.Windows.Threading.DispatcherPriority.Background);
+                    Check(ui == Environment.CurrentManagedThreadId && ui != openThread && ui != scanThread && scanThread != openThread
+                        && !pending.IsCompleted && !scan.IsCompleted && workspace.Layout.ItemActivity[path].OpenCount == 0,
+                        "扫描和打开同时等待时界面仍可调度，未完成的请求不计数", checks);
+                    releaseOpen.Set();
+                }
+                await pending.WaitAsync(timeout);
+            }
+        }
+        finally { releaseOpen.Set(); releaseScan.Set(); }
+        await scan.WaitAsync(timeout);
+        Check(scans == 1 && opens == folders.Count && recent.ActiveTab.Items.Count == folders.Count
+            && folders.All(p => recent.ActiveTab.Items.Contains(p) && workspace.Layout.ItemActivity[p].OpenCount == 1 && Directory.Exists(p)),
+            "连续新建并模拟打开 12 个文件夹，合并重复请求并保留全部归属", checks);
+        workspace.OrganizeRecent(recent);
+        Check(folders.All(p => workspace.Layout.Groups.Any(g => !g.IsRecent && g.ActiveTab.Items.Contains(p))),
+            "连续打开后的文件夹仍可归类", checks);
+    }
+
     private static void Check(bool condition, string label, List<string> results)
     { if (!condition) throw new InvalidOperationException(label); results.Add("PASS: " + label); Trace("PASS: " + label); }
     private static void Capture(Window window, string path)

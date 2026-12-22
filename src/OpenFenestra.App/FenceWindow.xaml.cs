@@ -24,7 +24,9 @@ internal sealed class EntryView(DesktopEntry entry, int iconSize = 48) : INotify
     public event PropertyChangedEventHandler? PropertyChanged;
     internal void RefreshName()
     {
-        Name = ShellFiles.Entry(Path).Name;
+        var name = ShellFiles.Entry(entry).Name;
+        if (Name == name) return;
+        Name = name;
         PropertyChanged?.Invoke(this, new(nameof(Name)));
     }
 }
@@ -404,11 +406,15 @@ public partial class FenceWindow : Window
         _workspace.Collect(Model.ActiveTab, files);
     }
     private void OnOpen(object sender, MouseButtonEventArgs e) { if (e.ChangedButton == MouseButton.Left) OpenSelected(); }
-    private void OpenSelected()
+    private async void OpenSelected()
     {
         if (Items.SelectedItem is not EntryView item) return;
-        try { _workspace.OpenItem(item.Path); }
-        catch (Exception error) { MessageBox.Show(this, error.Message, "无法打开项目", MessageBoxButton.OK, MessageBoxImage.Information); }
+        try { await _workspace.OpenItemAsync(item.Path); }
+        catch (Exception error)
+        {
+            if (!_closing && !_workspace.Exiting)
+                MessageBox.Show(this, error.Message, "无法打开项目", MessageBoxButton.OK, MessageBoxImage.Information);
+        }
     }
     private void OnItemKeyDown(object sender, KeyEventArgs e)
     {

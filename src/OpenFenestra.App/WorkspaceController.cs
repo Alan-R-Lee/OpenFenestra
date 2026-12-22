@@ -1,4 +1,6 @@
 using System.ComponentModel;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Interop;
 using System.Windows.Threading;
 using OpenFenestra.Core;
@@ -27,6 +29,9 @@ internal sealed class WorkspaceController : IDisposable
     private bool _peeking;
     private bool _captureDesktop = true;
     private DateTime _nextRecentScan;
+    private readonly CancellationTokenSource _lifetime = new();
+    private readonly HashSet<string> _opening = new(StringComparer.OrdinalIgnoreCase);
+    private bool _scanningShell, _scanningDirectories, _directoriesChanged;
     private string? _locatedPanelId;
     private ShelfWindow? _shelf;
     internal ShelfWindow? Shelf => _shelf;
@@ -48,7 +53,7 @@ internal sealed class WorkspaceController : IDisposable
         _desktop = new DesktopIntegration(this);
         Manager = new MainWindow(this);
         _save.Tick += (_, _) => { _save.Stop(); SaveNow(); };
-        _organize.Tick += (_, _) => { _organize.Stop(); RefreshRecent(); };
+        _organize.Tick += (_, _) => { _organize.Stop(); RefreshRecent(includeShell: false); };
         _anchor.Tick += (_, _) =>
         {
             _desktop.Tick();
@@ -94,8 +99,7 @@ internal sealed class WorkspaceController : IDisposable
         Application.Current.Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
         {
             if (_disposed) return;
-            try { RefreshRecent(); } catch (Exception error) { Report(error); }
-            foreach (var panel in Panels) panel.RefreshNames();
+            RefreshRecent();
             ConfigureAutoOrganize(); ConfigureDesktopIntegration(retryOnFailure: true); _anchor.Start();
             if (Layout.StartWithWindows)
             {
@@ -216,23 +220,73 @@ internal sealed class WorkspaceController : IDisposable
         _panels[group.Id].Activate();
     }
 
-    private void RefreshRecent()
+    private void RefreshRecent(bool includeShell = true)
     {
         if (_disposed || !_captureDesktop) return;
         if (IsDragging) { QueueOrganize(); return; }
-        _nextRecentScan = DateTime.UtcNow.AddSeconds(10);
+        if (includeShell) _nextRecentScan = DateTime.UtcNow.AddSeconds(10);
+        _ = ScanRecentAsync(includeShell ? ShellFiles.DesktopItemsForCapture : null);
+    }
+
+    // Watcher events only need the directories. A stalled Explorer snapshot
+    // must not delay a newly created folder or the UI's bridge heartbeat.
+    internal async Task ScanRecentAsync(Func<IReadOnlyList<DesktopEntry>>? shellScan,
+        Func<string[]>? directories = null)
+    {
+        if (_disposed) return;
+        if (shellScan is not null)
+        {
+            if (_scanningShell) return;
+            _scanningShell = true;
+        }
+        else
+        {
+            if (_scanningDirectories) { _directoriesChanged = true; return; }
+            _scanningDirectories = true;
+        }
+        var layout = Layout;
         try
         {
-            CaptureRecent(ShellFiles.DesktopItemsForCapture());
+            var entries = shellScan is not null
+                ? await ShellFiles.ScanAsync(shellScan)
+                : await Task.Run(() => ShellFiles.MergeDesktopEntries(directories?.Invoke() ?? DesktopPaths, []));
+            if (_disposed || Layout != layout) return;
+            if (IsDragging) { QueueOrganize(); return; }
+            CaptureRecent(entries);
+            if (shellScan is not null)
+                foreach (var panel in Panels) panel.RefreshNames();
         }
-        catch (Exception error) { Report(error); }
+        catch (Exception error) { if (!_disposed) Report(error); }
+        finally
+        {
+            if (shellScan is not null) _scanningShell = false;
+            else
+            {
+                _scanningDirectories = false;
+                if (_directoriesChanged && !_disposed) QueueOrganize();
+                _directoriesChanged = false;
+            }
+        }
     }
 
     internal int CaptureRecent(IEnumerable<DesktopEntry> entries)
     {
         var count = RecentItems.Capture(Layout, entries);
         // Old AutoOrganize preferences must not drain the inbox or spawn category panels.
-        if (count > 0) Notify($"最近分栏新增 {count} 个桌面项目");
+        if (count > 0)
+        {
+            var recent = Layout.Groups.First(g => g.IsRecent);
+            Status = $"最近分栏新增 {count} 个桌面项目";
+            if (_panels.TryGetValue(recent.Id, out var panel))
+            {
+                panel.Refresh();
+                if (Layout.Arrangement == PanelArrangementMode.Shelf) _shelf?.Refresh();
+            }
+            else { SyncPanels(); ApplyDesktopZOrder(); }
+            ScheduleSave();
+            _desktop.Refresh();
+            Changed?.Invoke();
+        }
         return count;
     }
 
@@ -301,10 +355,18 @@ internal sealed class WorkspaceController : IDisposable
         var count = DesktopAssignments.Collect(Layout, tab, paths);
         Notify($"已收纳 {count} 个图标 · 原文件位置保持不变");
     }
-    internal void OpenItem(string path)
+    internal async Task OpenItemAsync(string path, Action<string>? open = null)
     {
-        ShellFiles.Open(path);
-        RecordItemOpened(path);
+        if (_disposed || _opening.Contains(path)) return;
+        if (_opening.Count >= 8) throw new InvalidOperationException("资源管理器仍在处理打开请求，请稍后重试。");
+        var layout = Layout;
+        _opening.Add(path);
+        try
+        {
+            await ShellFiles.OpenAsync(path, open ?? ShellFiles.Open, _lifetime.Token);
+            if (!_disposed && Layout == layout) RecordItemOpened(path);
+        }
+        finally { _opening.Remove(path); }
     }
     internal void RecordItemOpened(string path)
     {
@@ -579,6 +641,7 @@ internal sealed class WorkspaceController : IDisposable
         if (_disposed) return;
         SaveNow(); // Windows logoff/shutdown must also flush the debounce queue.
         _disposed = true; Exiting = true; _save.Stop(); _organize.Stop(); _anchor.Stop();
+        _lifetime.Cancel(); _lifetime.Dispose();
         _desktop.Dispose();
         foreach (var watcher in _desktopWatchers) watcher.Dispose();
         if (_source is not null) { NativeDesktop.UnregisterHotKey(_source.Handle, 7); _source.RemoveHook(WndProc); }

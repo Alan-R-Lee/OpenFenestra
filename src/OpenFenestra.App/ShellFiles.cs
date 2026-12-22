@@ -34,25 +34,29 @@ internal static class ShellFiles
     private static readonly ConcurrentDictionary<string, ImageSource> Cache = new(StringComparer.OrdinalIgnoreCase);
     private static readonly Queue<string> CacheOrder = new(); // Only accessed on the icon STA.
     private static IReadOnlyDictionary<string, DesktopEntry> _desktopNames = new Dictionary<string, DesktopEntry>(StringComparer.OrdinalIgnoreCase);
-    private static readonly Lazy<System.Windows.Threading.Dispatcher> IconDispatcher = new(() =>
+    private static readonly Lazy<Task<Dispatcher>> IconDispatcher = CreateDispatcher("OpenFenestra Shell Icons");
+    private static readonly Lazy<Task<Dispatcher>> ScanDispatcher = CreateDispatcher("OpenFenestra Desktop Scan");
+    private static readonly Lazy<Task<Dispatcher>> OpenDispatcher = CreateDispatcher("OpenFenestra Shell Open");
+
+    private static Lazy<Task<Dispatcher>> CreateDispatcher(string name) => new(() =>
     {
-        System.Windows.Threading.Dispatcher? dispatcher = null;
-        using var ready = new System.Threading.ManualResetEventSlim();
-        var thread = new System.Threading.Thread(() =>
-        { dispatcher = System.Windows.Threading.Dispatcher.CurrentDispatcher; ready.Set(); System.Windows.Threading.Dispatcher.Run(); })
-        { IsBackground = true, Name = "OpenFenestra Shell Icons" };
-        thread.SetApartmentState(System.Threading.ApartmentState.STA); thread.Start(); ready.Wait();
-        return dispatcher!;
+        var ready = new TaskCompletionSource<Dispatcher>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var thread = new Thread(() =>
+        {
+            ready.SetResult(Dispatcher.CurrentDispatcher);
+            Dispatcher.Run();
+        }) { IsBackground = true, Name = name };
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        return ready.Task;
     });
 
-    internal static ImageSource? Icon(string path, int pixels = 128)
-        => Cache.TryGetValue(IconKey(path, pixels), out var image) ? image : IconDispatcher.Value.Invoke(() => ExtractIcon(path, pixels));
-
-    internal static Task<ImageSource?> IconAsync(string path, int pixels = 128, CancellationToken cancellation = default)
+    internal static async Task<ImageSource?> IconAsync(string path, int pixels = 128, CancellationToken cancellation = default)
     {
-        if (cancellation.IsCancellationRequested) return Task.FromCanceled<ImageSource?>(cancellation);
-        if (Cache.TryGetValue(IconKey(path, pixels), out var image)) return Task.FromResult<ImageSource?>(image);
-        return IconDispatcher.Value.InvokeAsync(() => ExtractIcon(path, pixels), DispatcherPriority.Background, cancellation).Task;
+        cancellation.ThrowIfCancellationRequested();
+        if (Cache.TryGetValue(IconKey(path, pixels), out var image)) return image;
+        var dispatcher = await IconDispatcher.Value.ConfigureAwait(false);
+        return await dispatcher.InvokeAsync(() => ExtractIcon(path, pixels), DispatcherPriority.Background, cancellation).Task.ConfigureAwait(false);
     }
     private static string IconKey(string path, int pixels) => path + "|" + Math.Clamp(pixels, 48, 256);
 
@@ -110,8 +114,19 @@ internal static class ShellFiles
         return entries;
     }
 
-    internal static DesktopEntry Entry(string path) => Volatile.Read(ref _desktopNames).TryGetValue(path, out var entry) ? entry : FileCatalog.Entry(path);
     internal static DesktopEntry Entry(DesktopEntry entry) => Volatile.Read(ref _desktopNames).TryGetValue(entry.Path, out var named) ? named : entry;
+
+    internal static async Task<IReadOnlyList<DesktopEntry>> ScanAsync(Func<IReadOnlyList<DesktopEntry>> scan)
+    {
+        var dispatcher = await ScanDispatcher.Value.ConfigureAwait(false);
+        return await dispatcher.InvokeAsync(scan).Task.ConfigureAwait(false);
+    }
+
+    internal static async Task OpenAsync(string path, Action<string> open, CancellationToken cancellation)
+    {
+        var dispatcher = await OpenDispatcher.Value.ConfigureAwait(false);
+        await dispatcher.InvokeAsync(() => open(path), DispatcherPriority.Normal, cancellation).Task.ConfigureAwait(false);
+    }
 
     internal static IReadOnlyList<DesktopEntry> DesktopItemsForCapture()
     {
@@ -136,10 +151,10 @@ internal static class ShellFiles
         if (DesktopAssignments.IsVirtual(path))
         {
             var start = new ProcessStartInfo("explorer.exe") { UseShellExecute = false };
-            start.ArgumentList.Add("shell:" + path); Process.Start(start); return;
+            start.ArgumentList.Add("shell:" + path); Process.Start(start)?.Dispose(); return;
         }
         if (!File.Exists(path) && !Directory.Exists(path)) throw new FileNotFoundException("原文件已移动或删除。", path);
-        Process.Start(new ProcessStartInfo(path) { UseShellExecute = true });
+        Process.Start(new ProcessStartInfo(path) { UseShellExecute = true })?.Dispose();
     }
     internal static void Reveal(string path)
     {

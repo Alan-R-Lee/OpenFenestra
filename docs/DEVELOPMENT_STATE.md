@@ -1,12 +1,12 @@
 # 开发状态与接续入口
 
-更新日期：2026-11-23。此文件记录交接快照，不是实时远程状态。后续对话先读根目录 `AGENTS.md` 和 `.agents/skills/openfenestra-dev/SKILL.md`，再核查 Git、版本和当前任务。
+更新日期：2026-12-22。此文件记录交接快照。后续对话先读根目录 `AGENTS.md` 和 `.agents/skills/openfenestra-dev/SKILL.md`，再核查 Git、版本和当前任务。
 
 ## 当前基线
 
 - 项目：OpenFenestra，独立实现、MIT，保留 Explorer 原生桌面；目标 Windows 11 x64，WPF / .NET 10 + x64 C++ ShellBridge。
 - 远程：`https://github.com/Alan-R-Lee/OpenFenestra.git`。2026-11-19 通过 GitHub 接口核实为公开仓库；本轮未更改可见性。
-- 当前源码、本机运行版本和最新正式版均为 `v1.1.0`，包含本轮滚动条样式。[PR #2](https://github.com/Alan-R-Lee/OpenFenestra/pull/2) 已完成审阅并合并至 `main`；本轮美化通过 `codex/desktop-scrollbar-release` 同步到 `main`，发布提交为 `a38d211`。[v1.1.0 Release](https://github.com/Alan-R-Lee/OpenFenestra/releases/tag/v1.1.0) 已发布并标记为最新版本。
+- 源码和本机修复版沿用 1.1.0 版本号。[v1.1.0 Release](https://github.com/Alan-R-Lee/OpenFenestra/releases/tag/v1.1.0) 对应发布提交 `a38d211`，不含 12 月的修复。
 - 产品迭代从 `8872031` 开始，经 `codex/desktop-workflow-iteration` 提交并合并。版本更新分支为 `codex/version-1.1.0`，基于 `main` 的合并提交 `1bdc40d`，同步目标为 `main`。
 - 2026-11-03 已将 17 条历史提交的个人邮箱改为 GitHub 隐私邮箱，并同步两个远程分支和 `v1.0.0` 标签。源码树和已发布资产未改变；原始历史只在本机忽略的 `.qa` 私有备份中。避免使用旧克隆重新带回原历史。
 
@@ -21,6 +21,14 @@
 - 原生控制器心跳、退出 / 崩溃恢复、桥接能力检查；跨虚拟桌面固定适配已实现，但实际切换仍待扩大验收。
 
 具体协议和兼容边界见 [架构](ARCHITECTURE.md) 与 [验证](TESTING.md)，不能把上面的功能清单当作所有 Windows 构建均通过的保证。
+
+## 2026-12-22 连续新建和打开文件夹时的界面挂起
+
+- 本机 Windows 记录了 AppHangB1，缺少挂起线程的调用栈。旧代码在界面线程同步读取 Explorer 桌面和打开项目，长时间等待可能阻塞桥接心跳。保留原有失联恢复机制和原生 DLL。
+- 目录变化单独在后台扫描。Shell 补扫、图标加载、打开请求分别使用后台 STA。合并重复请求，收纳新项目时避免重建无关分栏。打开成功后才更新使用次数，退出或切换布局后忽略过期结果。
+- Release 构建零警告、零错误。56 项 Core、22 项 Shell 数据、71 项 WPF 冒烟通过，含 12 个新建文件夹和模拟阻塞检查。独立探针在补扫实际桌面的同时，连续 5 轮从测试分栏打开临时文件夹，逐次核实 Explorer 路径和计数。未在日常桌面用真实鼠标重现原始挂起。
+- 便携 ZIP 的 48 个条目、校验和及原生运行时声明检查通过。打包 EXE 另通过 71 项 WPF 冒烟。备份原安装和布局后已更新本机并启动，布局文件逐字节一致，自启动保留。只读检查确认桥接已连接、能力值 15、所有当前桌面项目均已收纳。未重启 Explorer。本机 Windows 构建仍不支持跨虚拟桌面固定。
+- 验证和备份在忽略目录 `.qa/folder-hang-20261222/`，完整回归在 `.qa/run-7d212bbbcc4d480c8205c37591cc94b9/`。本轮从 `codex/fix-folder-hang` 同步到 `main`，不创建标签或发布新版本。
 
 ## 2026-11-23 分栏滚动条样式
 
